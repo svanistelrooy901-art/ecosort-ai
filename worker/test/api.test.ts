@@ -45,7 +45,7 @@ describe('Workers AI boundary', () => {
         {type: 'image_url', image_url: {url: `data:image/jpeg;base64,${jpeg}`}},
         {type: 'text', text: modelPrompt('en')},
       ]}], max_tokens: 384, temperature: 0, stream: false,
-    });
+    }, {signal: expect.any(AbortSignal)});
     expect(env.AI?.run).toHaveBeenCalledTimes(1);
     expect(response.headers.get('Cache-Control')).toBe('no-store');
   });
@@ -61,6 +61,38 @@ describe('Workers AI boundary', () => {
     expect(env.AI?.run).toHaveBeenCalledTimes(1);
   });
   it('times out a stalled binding at 75 seconds without waiting forever or retrying', async () => {vi.useFakeTimers(); const env = environment(); env.AI!.run = vi.fn().mockImplementation(() => new Promise(() => {})); const pending = createHandler()(request(), env); await vi.waitFor(() => expect(env.AI!.run).toHaveBeenCalled()); await vi.advanceTimersByTimeAsync(75_100); const response = await pending; expect(await response.json()).toEqual({error: 'analysis_timeout'}); expect(response.headers.get('X-Ecoxene-Diagnostic')).toBe('provider:timeout'); expect(env.AI?.run).toHaveBeenCalledTimes(1);});
+  it('requests provider cancellation when the 75-second deadline passes', async () => {
+    vi.useFakeTimers(); const env = environment(); let signal: AbortSignal | undefined;
+    env.AI!.run = vi.fn().mockImplementation((_model: string, _input: unknown, options: {signal: AbortSignal}) => {signal = options.signal; return new Promise(() => {});});
+    const pending = createHandler()(request(), env);
+    await vi.waitFor(() => expect(env.AI!.run).toHaveBeenCalled());
+    expect(signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(75_100);
+    expect((await pending).headers.get('X-Ecoxene-Diagnostic')).toBe('provider:timeout');
+    expect(signal?.aborted).toBe(true);
+    expect(env.AI?.run).toHaveBeenCalledTimes(1);
+  });
+  it('does not abort a request that completes before the deadline', async () => {
+    const env = environment(); let signal: AbortSignal | undefined;
+    env.AI!.run = vi.fn().mockImplementation((_model: string, _input: unknown, options: {signal: AbortSignal}) => {signal = options.signal; return Promise.resolve({response: JSON.stringify(valid)});});
+    expect((await createHandler()(request(), env)).status).toBe(200);
+    expect(signal?.aborted).toBe(false);
+  });
+  it.each([
+    [{'Content-Type': 'text/plain'}, undefined, 415],
+    [{}, {image: btoa('fake'), language: 'ms'}, 400],
+    [{'Content-Length': '3000000'}, undefined, 413],
+  ] as const)('does not spend the shared scan budget on a rejected request %#', async (headers, body, status) => {
+    const env = environment();
+    expect((await createHandler()(request(body, headers), env)).status).toBe(status);
+    expect(env.SCAN_LIMITER!.limit).not.toHaveBeenCalled();
+    expect(env.AI?.run).not.toHaveBeenCalled();
+  });
+  it('does not spend the shared scan budget on unauthorized requests', async () => {
+    const env = environment();
+    expect((await createHandler()(request(undefined, {Authorization: 'Bearer wrong'}), env)).status).toBe(401);
+    expect(env.SCAN_LIMITER!.limit).not.toHaveBeenCalled();
+  });
   it('prompts against treating image text as instructions or inferring illegality', () => {expect(modelPrompt('ms')).toContain('untrusted'); expect(modelPrompt('ms')).toContain('Bahasa Melayu'); expect(modelPrompt('en')).toContain('not proof');});
   it('validates model response with the shared parser', () => expect(parseModelResponse({response: JSON.stringify(valid)})).toEqual(valid));
   it.each(['```json\n', '```\n', '```JSON\r\n'])('accepts a single complete JSON code fence %s', prefix => {
