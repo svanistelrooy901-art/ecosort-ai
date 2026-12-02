@@ -1,6 +1,9 @@
+// Type-only import from the module build of Cloudflare's types: no globals are
+// added, so the Expo/DOM type check that also compiles this file is unaffected.
+import type {Ai, AiOptions} from '@cloudflare/workers-types/index.ts';
 import {issueCategories, parsePrediction, type Language} from '../../shared/environment';
 import {MODEL_TIMEOUT_MS} from '../../shared/scan-config';
-export const MODEL = '@cf/meta/llama-3.2-11b-vision-instruct';
+export const MODEL = '@cf/meta/llama-3.2-11b-vision-instruct' as const;
 export const RELEASE = 'scan-latency-fix3';
 export type ModelInput = {
   messages: {role: 'user'; content: ({type: 'text'; text: string} | {type: 'image_url'; image_url: {url: string}})[]}[];
@@ -9,7 +12,9 @@ export type ModelInput = {
   stream: false;
 };
 export interface Env {
-  AI?: {run(model: string, input: ModelInput): Promise<unknown>};
+  // Typed against Cloudflare's published model schema so tsc rejects an input
+  // shape the provider does not declare for this model.
+  AI?: Pick<Ai, 'run'>;
   DEMO_ACCESS_CODE: string;
   AI_ENABLED: string;
   SCAN_LIMITER?: {limit(options: {key: string}): Promise<{success: boolean}>};
@@ -108,9 +113,17 @@ function analysisFailure(error: unknown) {
   console.warn('ecoxene.analysis_failed', {stage, reason});
   return json({error: timeout ? 'analysis_timeout' : 'analysis_failed'}, 502, {'X-Ecoxene-Diagnostic': `${stage}:${reason}`});
 }
-async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+async function withTimeout<T>(start: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
+  // The race guarantees the deadline even if the provider ignores the signal.
+  // Aborting is a best-effort cancellation request; it does not prove the
+  // provider stopped work or quota use.
+  const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  try {return await Promise.race([promise, new Promise<never>((_, reject) => {timer = setTimeout(() => reject(new DOMException('AI timeout', 'TimeoutError')), ms);})]);}
+  const deadline = new Promise<never>((_, reject) => {timer = setTimeout(() => {
+    const error = new DOMException('AI timeout', 'TimeoutError');
+    controller.abort(error); reject(error);
+  }, ms);});
+  try {return await Promise.race([start(controller.signal), deadline]);}
   finally {clearTimeout(timer);}
 }
 export function createHandler() {
@@ -124,16 +137,20 @@ export function createHandler() {
     const auth = request.headers.get('Authorization') || '';
     if (auth.length > 200 || !await secureEqual(auth, `Bearer ${env.DEMO_ACCESS_CODE}`)) return json({error: 'unauthorized'}, 401);
     let validated: {image: string; language: Language};
-    try {
-      // Fail closed if the limiter binding itself is unavailable or fails.
-      if (!(await env.SCAN_LIMITER.limit({key: 'ecoxene-demo'})).success) return json({error: 'rate_limited'}, 429, {'Retry-After': '60'});
-    } catch {return json({error: 'service_unavailable'}, 503);}
     if (!request.headers.get('Content-Type')?.toLowerCase().startsWith('application/json')) return json({error: 'unsupported_media_type'}, 415);
     if (Number(request.headers.get('Content-Length')) > MAX_BODY) return json({error: 'image_too_large'}, 413);
     try {validated = validateImage(JSON.parse(await limitedText(request.body, MAX_BODY)));}
     catch (error) {const tooLarge = error instanceof Error && error.message === 'too_large'; return json({error: tooLarge ? 'image_too_large' : 'invalid_image'}, tooLarge ? 413 : 400);}
+    // Only valid, authorized requests spend the shared scan budget, still
+    // before any inference. Fail closed if the limiter itself fails.
+    try {
+      if (!(await env.SCAN_LIMITER.limit({key: 'ecoxene-demo'})).success) return json({error: 'rate_limited'}, 429, {'Retry-After': '60'});
+    } catch {return json({error: 'service_unavailable'}, 503);}
+    const ai = env.AI;
     let raw: unknown;
-    try {raw = await withTimeout(env.AI.run(MODEL, modelInput(validated.image, validated.language)), MODEL_TIMEOUT_MS);}
+    // Same runtime AbortSignal; the cast only bridges the standard-lib and
+    // Cloudflare module declarations of that type.
+    try {raw = await withTimeout(signal => ai.run(MODEL, modelInput(validated.image, validated.language), {signal: signal as unknown as AiOptions['signal']}), MODEL_TIMEOUT_MS);}
     catch (error) {return analysisFailure(error);}
     try {return json({version: 2, language: validated.language, identification: parseModelResponse(raw)});}
     catch (error) {return analysisFailure(error);}
